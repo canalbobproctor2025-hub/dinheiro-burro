@@ -6,7 +6,8 @@ Fila (o projeto coloca os arquivos aqui, em ordem):
   postagem/fila/<lote>/NN-nome.png   capa 1080x1920 (opcional; entra como cartão final de 0,6 s)
 
 Comandos:
-  python scripts/postar_ig.py configurar [usuario_ig]  # token do Explorer → token da Página que não expira + IG_USER_ID
+  python scripts/postar_ig.py configurar [usuario_ig]  # confere o token do Instagram e grava o IG_USER_ID
+  python scripts/postar_ig.py renovar                  # mais 60 dias de token (PC + GitHub)
   python scripts/postar_ig.py verificar                # testa conta e token (não posta)
   python scripts/postar_ig.py status                   # fila e publicados
   python scripts/postar_ig.py simular                  # mostra o próximo post (não posta)
@@ -14,7 +15,7 @@ Comandos:
   python scripts/postar_ig.py postar                   # posta o próximo agora
   python scripts/postar_ig.py agendado                 # posta se o horário atual ainda não teve post (cron)
 
-.env (só no PC, nunca no git): FB_APP_ID, FB_APP_SECRET, IG_TOKEN, IG_USER_ID, IG_MODO=facebook.
+.env (só no PC, nunca no git): IG_TOKEN, IG_USER_ID, IG_MODO=instagram (login do Instagram, sem Página do Facebook).
 Na nuvem (IG_NUVEM=1): IG_TOKEN e IG_USER_ID vêm dos segredos; a fila vem de postagem/nuvem.json e os vídeos do
 Release <lote>. Registro: postagem/postados.json e postagem/log.txt (o robô faz commit deles).
 """
@@ -53,7 +54,7 @@ SEM_JANELA = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # ------------------------------------------------------------------ utilidades
 def limpar_segredo(k, v):
     """Segredos colados no GitHub costumam vir com espaços, quebras de linha ou 'IG_TOKEN=' junto."""
-    padrao = {"IG_TOKEN": r"EA[A-Za-z0-9]{40,}", "IG_USER_ID": r"\d{5,}"}.get(k)
+    padrao = {"IG_TOKEN": r"IG[A-Za-z0-9_-]{40,}", "IG_USER_ID": r"\d{5,}"}.get(k)
     m = re.search(padrao, v) if padrao else None
     return m.group(0) if m else v.strip()
 
@@ -182,7 +183,7 @@ class Api:
         self.ig, self.token = env.get("IG_USER_ID", ""), env.get("IG_TOKEN", "")
         if not self.ig or not self.token:
             raise RuntimeError("Falta IG_USER_ID e/ou IG_TOKEN (.env no PC, segredos no GitHub).")
-        self.base = f"https://graph.facebook.com/{VERSAO}"
+        self.base = f"https://graph.instagram.com/{VERSAO}"  # login direto do Instagram, sem Página do Facebook
 
     def _req(self, metodo, caminho, **kw):
         r = requests.request(metodo, f"{self.base}/{caminho}", headers={"Authorization": f"Bearer {self.token}"},
@@ -241,39 +242,34 @@ class Api:
 
 # ------------------------------------------------------------------ comandos
 def configurar():
+    """Token do Painel do app (Instagram > Gerar token, vale 60 dias) -> confere a conta e grava o IG_USER_ID."""
     env = ler_env()
     token = env.get("IG_TOKEN")
     if not token:
-        sys.exit("Cole o token do Graph API Explorer em .env como IG_TOKEN=... e rode de novo.")
-    base = f"https://graph.facebook.com/{VERSAO}"
-    if not (env.get("FB_APP_ID") and env.get("FB_APP_SECRET")):
-        sys.exit("Preencha FB_APP_ID e FB_APP_SECRET no .env (sem eles o token expira em ~1 hora).")
-    r = requests.get(f"{base}/oauth/access_token", timeout=TIMEOUT, params={
-        "grant_type": "fb_exchange_token", "client_id": env["FB_APP_ID"],
-        "client_secret": env["FB_APP_SECRET"], "fb_exchange_token": token})
+        sys.exit("Cole o token do Instagram em .env como IG_TOKEN=... e rode de novo.")
+    r = requests.get(f"https://graph.instagram.com/{VERSAO}/me", timeout=TIMEOUT,
+                     headers={"Authorization": f"Bearer {token}"}, params={"fields": "user_id,username,account_type"})
     if not r.ok:
-        sys.exit("Não consegui gerar o token de longa duração: " + erro_api(r))
-    token = r.json()["access_token"]
-    r = requests.get(f"{base}/me/accounts", timeout=TIMEOUT, headers={"Authorization": f"Bearer {token}"},
-                     params={"fields": "name,access_token,instagram_business_account{username}"})
-    if not r.ok:
-        sys.exit("Não consegui listar as Páginas: " + erro_api(r))
-    paginas = [p for p in r.json().get("data", []) if p.get("instagram_business_account")]
-    if not paginas:
-        sys.exit("Nenhuma Página do Facebook com Instagram profissional ligado foi autorizada neste token.")
+        sys.exit("O Instagram recusou o token: " + erro_api(r))
+    d = r.json()
+    d = d["data"][0] if d.get("data") else d
     quero = sys.argv[2].lstrip("@") if len(sys.argv) > 2 else None
-    alvo = next((p for p in paginas if p["instagram_business_account"].get("username") == quero), None)
-    if quero and not alvo:
-        sys.exit(f"@{quero} não está entre as contas autorizadas: "
-                 + ", ".join("@" + p["instagram_business_account"].get("username", "?") for p in paginas))
-    if not alvo:
-        if len(paginas) > 1:
-            sys.exit("Mais de uma conta autorizada; rode: python scripts/postar_ig.py configurar <usuario_ig>")
-        alvo = paginas[0]
-    gravar_env({"IG_MODO": "facebook", "IG_USER_ID": alvo["instagram_business_account"]["id"],
-                "IG_TOKEN": alvo["access_token"]})
-    print(f"Configurado: Página '{alvo['name']}' → @{alvo['instagram_business_account'].get('username')}. "
-          "Token da Página (não expira) salvo no .env.")
+    if quero and d.get("username") != quero:
+        sys.exit(f"Este token é da conta @{d.get('username')}, não de @{quero}. Gere de novo entrando na conta certa.")
+    gravar_env({"IG_MODO": "instagram", "IG_USER_ID": str(d["user_id"])})
+    print(f"Configurado: @{d.get('username')} ({d.get('account_type')}). IG_USER_ID salvo no .env.")
+
+
+def renovar():
+    """Renova o token por mais 60 dias e atualiza o .env e o segredo do GitHub. Precisa ter mais de 24 h de uso."""
+    r = requests.get("https://graph.instagram.com/refresh_access_token", timeout=TIMEOUT,
+                     params={"grant_type": "ig_refresh_token", "access_token": ler_env().get("IG_TOKEN", "")})
+    if not r.ok:
+        sys.exit("Não renovou: " + erro_api(r))
+    d = r.json()
+    gravar_env({"IG_TOKEN": d["access_token"]})
+    subprocess.run(["gh", "secret", "set", "IG_TOKEN"], input=d["access_token"], text=True, cwd=RAIZ, check=True)
+    print(f"Token renovado por {d.get('expires_in', 0) // 86400} dias, no PC e no GitHub.")
 
 
 def verificar():
@@ -365,8 +361,7 @@ def postar():
                 url = f"https://github.com/{repo}/releases/download/{chave.split('/')[0]}/{mp4.name}"
                 container = api.criar_container_link(url, legenda, ler_json(MANIFESTO)[chave].get("thumb_ms"))
             else:
-                arq, thumb = preparar(chave, mp4, capa)
-                container = api.criar_container(arq, legenda, thumb)
+                raise RuntimeError("neste modo só a nuvem publica: o Instagram busca o vídeo no Release do GitHub")
             item.update(status="enviado", container=container, container_em=time.time())
             reg[chave] = item
             salvar_json(REGISTRO, reg)
@@ -389,7 +384,7 @@ def postar():
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
-    acoes = {"configurar": configurar, "verificar": verificar, "status": status,
+    acoes = {"configurar": configurar, "renovar": renovar, "verificar": verificar, "status": status,
              "simular": simular, "nuvem": nuvem, "postar": postar, "agendado": agendado}
     if cmd not in acoes:
         sys.exit(__doc__)

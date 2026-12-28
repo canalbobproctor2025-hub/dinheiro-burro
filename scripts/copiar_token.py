@@ -5,7 +5,7 @@ import sys
 from postar_ig import ler_env
 
 token = ler_env().get("IG_TOKEN", "")
-if not token.startswith("EA"):
+if not token.startswith("IG"):
     sys.exit("ERRO: o IG_TOKEN não está preenchido no .env.")
 if "--testar" in sys.argv:
     sys.exit("ok")
