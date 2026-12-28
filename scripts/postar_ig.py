@@ -15,7 +15,7 @@ Comandos:
   python scripts/postar_ig.py postar                   # posta o próximo agora
   python scripts/postar_ig.py agendado                 # posta se o horário atual ainda não teve post (cron)
 
-.env (só no PC, nunca no git): IG_TOKEN, IG_USER_ID, IG_MODO=instagram (login do Instagram, sem Página do Facebook).
+.env (só no PC, nunca no git): IG_TOKEN, IG_USER_ID, IG_MODO=sem-pagina (login unificado ou do Instagram).
 Na nuvem (IG_NUVEM=1): IG_TOKEN e IG_USER_ID vêm dos segredos; a fila vem de postagem/nuvem.json e os vídeos do
 Release <lote>. Registro: postagem/postados.json e postagem/log.txt (o robô faz commit deles).
 """
@@ -54,7 +54,7 @@ SEM_JANELA = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # ------------------------------------------------------------------ utilidades
 def limpar_segredo(k, v):
     """Segredos colados no GitHub costumam vir com espaços, quebras de linha ou 'IG_TOKEN=' junto."""
-    padrao = {"IG_TOKEN": r"IG[A-Za-z0-9_-]{40,}", "IG_USER_ID": r"\d{5,}"}.get(k)
+    padrao = {"IG_TOKEN": r"(?:EA|IG)[A-Za-z0-9_-]{40,}", "IG_USER_ID": r"\d{5,}"}.get(k)
     m = re.search(padrao, v) if padrao else None
     return m.group(0) if m else v.strip()
 
@@ -178,12 +178,18 @@ def erro_api(r):
         return f"HTTP {r.status_code}: {r.text[:300]}"
 
 
+def base_api(token):
+    """Sem Página do Facebook: token EA... = login unificado (portfólio); token IG... = login do Instagram."""
+    host = "graph.instagram.com" if token.startswith("IG") else "graph.facebook.com"
+    return f"https://{host}/{VERSAO}"
+
+
 class Api:
     def __init__(self, env):
         self.ig, self.token = env.get("IG_USER_ID", ""), env.get("IG_TOKEN", "")
         if not self.ig or not self.token:
             raise RuntimeError("Falta IG_USER_ID e/ou IG_TOKEN (.env no PC, segredos no GitHub).")
-        self.base = f"https://graph.instagram.com/{VERSAO}"  # login direto do Instagram, sem Página do Facebook
+        self.base = base_api(self.token)
 
     def _req(self, metodo, caminho, **kw):
         r = requests.request(metodo, f"{self.base}/{caminho}", headers={"Authorization": f"Bearer {self.token}"},
@@ -247,21 +253,27 @@ def configurar():
     token = env.get("IG_TOKEN")
     if not token:
         sys.exit("Cole o token do Instagram em .env como IG_TOKEN=... e rode de novo.")
-    r = requests.get(f"https://graph.instagram.com/{VERSAO}/me", timeout=TIMEOUT,
-                     headers={"Authorization": f"Bearer {token}"}, params={"fields": "user_id,username,account_type"})
-    if not r.ok:
-        sys.exit("O Instagram recusou o token: " + erro_api(r))
-    d = r.json()
-    d = d["data"][0] if d.get("data") else d
     quero = sys.argv[2].lstrip("@") if len(sys.argv) > 2 else None
-    if quero and d.get("username") != quero:
-        sys.exit(f"Este token é da conta @{d.get('username')}, não de @{quero}. Gere de novo entrando na conta certa.")
-    gravar_env({"IG_MODO": "instagram", "IG_USER_ID": str(d["user_id"])})
-    print(f"Configurado: @{d.get('username')} ({d.get('account_type')}). IG_USER_ID salvo no .env.")
+    ig = token.startswith("IG")
+    r = requests.get(base_api(token) + ("/me" if ig else "/me/assigned_instagram_accounts"), timeout=TIMEOUT,
+                     headers={"Authorization": f"Bearer {token}"},
+                     params={"fields": "user_id,username" if ig else "id,username"})
+    if not r.ok:
+        sys.exit("A Meta recusou o token: " + erro_api(r))
+    d = r.json()
+    contas = d.get("data") or ([d] if ig else [])
+    alvo = next((c for c in contas if not quero or c.get("username") == quero), None)
+    if not alvo or (not quero and len(contas) > 1):
+        sys.exit(f"Conta @{quero or '?'} não encontrada neste token. Contas: "
+                 + (", ".join("@" + c.get("username", "?") for c in contas) or "nenhuma"))
+    gravar_env({"IG_MODO": "sem-pagina", "IG_USER_ID": str(alvo.get("user_id") or alvo["id"])})
+    print(f"Configurado: @{alvo.get('username')}. IG_USER_ID salvo no .env.")
 
 
 def renovar():
     """Renova o token por mais 60 dias e atualiza o .env e o segredo do GitHub. Precisa ter mais de 24 h de uso."""
+    if not ler_env().get("IG_TOKEN", "").startswith("IG"):
+        sys.exit("Este tipo de token não se renova por aqui: gere outro no Painel do app antes de vencer.")
     r = requests.get("https://graph.instagram.com/refresh_access_token", timeout=TIMEOUT,
                      params={"grant_type": "ig_refresh_token", "access_token": ler_env().get("IG_TOKEN", "")})
     if not r.ok:
